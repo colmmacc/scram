@@ -23,6 +23,8 @@ import pathlib
 import boto3
 import json
 import time
+import urllib.request
+import urllib.error
 import uuid
 
 def usage() -> None:
@@ -304,10 +306,20 @@ def acm(session: boto3.Session, domains: List[str], hosted_zones: Dict[str, Dict
         return cert_arn
 
     validation_options = cert_details['Certificate']['DomainValidationOptions']
+    
     # Add DNS validation records to Route 53
+    failed_domains = []
     for option in validation_options:
         domain = option['DomainName']
         record = option['ResourceRecord']
+        
+        # Check if hosted zone exists for this domain
+        if domain not in hosted_zones:
+            failure(f"DNS validation record for {domain}")
+            progress(f"    Error: No hosted zone found for {domain}")
+            failed_domains.append(domain)
+            continue
+        
         zone_id = hosted_zones[domain]['Id']
     
         try:
@@ -333,38 +345,47 @@ def acm(session: boto3.Session, domains: List[str], hosted_zones: Dict[str, Dict
         except Exception as e:
             failure(f"DNS validation record for {domain}")
             print(f"    Error: {str(e)}")
-        
-        # Wait for certificate validation
-        max_attempts = 300  # 10 minutes maximum
-        attempts = 0
-        
-        while attempts < max_attempts:
-            cert_details = acm_client.describe_certificate(CertificateArn=cert_arn)
-            cert_status = cert_details['Certificate']['Status']
-            
-            if cert_status == 'ISSUED':
-                success("ACM Certificate validation")
-                return cert_arn
-            elif cert_status == 'FAILED':
-                failure("ACM Certificate validation")
-                print(f"    Error: {cert_details['Certificate']['FailureReason']}")
-                return None
-            
-            # Check if all validation records are valid
-            all_valid = True
-            for option in cert_details['Certificate']['DomainValidationOptions']:
-                if option['ValidationStatus'] != 'SUCCESS':
-                    all_valid = False
-                    break
-            
-            if all_valid:
-                print("\nAll validation records are valid, waiting for final issuance...")
-            
-            attempts += 1
-            time.sleep(2)  # Wait 2 seconds between checks
-        
-        failure("ACM Certificate validation time out")
+            failed_domains.append(domain)
+    
+    # If any DNS records failed to create, abort
+    if failed_domains:
+        failure("ACM Certificate validation setup failed")
+        print(f"    Failed to create DNS records for: {', '.join(failed_domains)}")
+        print(f"    Certificate {cert_arn} left in PENDING_VALIDATION state")
+        print(f"    You can manually add DNS records or delete the certificate")
         return None
+    
+    # Wait for certificate validation (after all DNS records are created)
+    max_attempts = 300  # 10 minutes maximum
+    attempts = 0
+    
+    while attempts < max_attempts:
+        cert_details = acm_client.describe_certificate(CertificateArn=cert_arn)
+        cert_status = cert_details['Certificate']['Status']
+        
+        if cert_status == 'ISSUED':
+            success("ACM Certificate validation")
+            return cert_arn
+        elif cert_status == 'FAILED':
+            failure("ACM Certificate validation")
+            print(f"    Error: {cert_details['Certificate']['FailureReason']}")
+            return None
+        
+        # Check if all validation records are valid
+        all_valid = True
+        for option in cert_details['Certificate']['DomainValidationOptions']:
+            if option['ValidationStatus'] != 'SUCCESS':
+                all_valid = False
+                break
+        
+        if all_valid and attempts % 15 == 0:
+            print("\nAll validation records are valid, waiting for final issuance...")
+        
+        attempts += 1
+        time.sleep(2)  # Wait 2 seconds between checks
+    
+    failure("ACM Certificate validation time out")
+    return None
 
 # Create S3 buckets
 def s3_buckets(session: boto3.Session, bucket: str, log_bucket: str) -> None:
@@ -385,7 +406,11 @@ def s3_buckets(session: boto3.Session, bucket: str, log_bucket: str) -> None:
 
         # Create a bucket
         progress(f"    Creating S3 bucket {bucket}")
-        s3_client.create_bucket(Bucket = bucket)#,  CreateBucketConfiguration={'LocationConstraint': 'us-east-1'})
+        region = session.region_name
+        if region == 'us-east-1':
+            s3_client.create_bucket(Bucket = bucket)
+        else:
+            s3_client.create_bucket(Bucket = bucket, CreateBucketConfiguration={'LocationConstraint': region})
 
     try:
         s3_client.head_bucket(Bucket = log_bucket)
@@ -395,7 +420,11 @@ def s3_buckets(session: boto3.Session, bucket: str, log_bucket: str) -> None:
 
         # Create a bucket
         progress(f"    Creating S3 bucket {log_bucket}")
-        s3_client.create_bucket(Bucket = log_bucket)#,  CreateBucketConfiguration={'LocationConstraint': 'us-east-1'})
+        region = session.region_name
+        if region == 'us-east-1':
+            s3_client.create_bucket(Bucket = log_bucket)
+        else:
+            s3_client.create_bucket(Bucket = log_bucket, CreateBucketConfiguration={'LocationConstraint': region})
         
 
 def s3_policy(session: boto3.Session, bucket: str, log_bucket: str,distribution: str) -> None:
@@ -541,6 +570,7 @@ def cloudfront(session: boto3.Session, domains: List[str], cert_arn: str) -> Opt
             'Items': [{
                 'Id': f'S3-{s3_bucket}',
                 'DomainName': f'{s3_bucket}.s3.amazonaws.com',
+                'OriginAccessControlId': '',
                 'S3OriginConfig': {
                     'OriginAccessIdentity': ''
                 }
@@ -557,7 +587,9 @@ def cloudfront(session: boto3.Session, domains: List[str], cert_arn: str) -> Opt
                 'Quantity': 0
             },
             'ViewerProtocolPolicy': 'redirect-to-https',
-            'MinTTL': 60 * 60 * 24 * 30 # 30 days
+            'MinTTL': 0,
+            'DefaultTTL': 2592000,  # 30 days for CloudFront
+            'MaxTTL': 31536000  # 1 year
         },
         'CacheBehaviors': {'Quantity': 0},
         'CustomErrorResponses': {'Quantity': 0},
@@ -811,6 +843,7 @@ def get_s3_checksums(s3_client, bucket: str) -> Dict[str, str]:
                     checksum = response.get('Metadata', {}).get('sha256', '')
                     if checksum:
                         checksum_map[key] = checksum
+                        checksum_map[key] = checksum
                 except Exception as e:
                     progress(f"    Error getting checksum for {key}: {str(e)}")
     
@@ -883,7 +916,7 @@ def s3_sync(session: boto3.Session, bucket: str) -> Set[str]:
                     file_path,
                     ExtraArgs={
                         'ContentType': content_type,
-                        'CacheControl': 'max-age=3600',  # Cache for 1 hour
+                        'CacheControl': 'public, max-age=0, must-revalidate',  # Browsers don't cache, but CloudFront does
                         'Metadata': {
                             'sha256': checksum
                         }
@@ -903,6 +936,91 @@ def s3_sync(session: boto3.Session, bucket: str) -> Set[str]:
         progress(f"    Error: {str(e)}")
         return set()
 
+def verify_deployment(domains: List[str], local_checksums: Dict[str, str], files_to_verify: Optional[Set[str]] = None) -> bool:
+    """Verify that deployed files match local files by fetching and comparing.
+    
+    Args:
+        domains: List of domains to check
+        local_checksums: Dictionary mapping file paths to their local checksums
+        files_to_verify: Optional set of specific files to verify. If None, verifies all files.
+        
+    Returns:
+        True if all files match, False otherwise
+    """
+    if not local_checksums:
+        progress("No files to verify")
+        return True
+    
+    # If specific files provided, only verify those
+    if files_to_verify is not None:
+        checksums_to_verify = {path: checksum for path, checksum in local_checksums.items() 
+                               if path in files_to_verify}
+    else:
+        checksums_to_verify = local_checksums
+    
+    if not checksums_to_verify:
+        progress("No files to verify")
+        return True
+    
+    # Use the first domain for verification
+    domain = domains[0]
+    base_url = f"https://{domain}"
+    
+    progress(f"Verifying {len(checksums_to_verify)} file(s) at {base_url}")
+    
+    all_match = True
+    verified_count = 0
+    failed_files = []
+    
+    for file_path, local_checksum in checksums_to_verify.items():
+        # Skip hidden files and directories
+        if file_path.startswith('.'):
+            continue
+            
+        url = f"{base_url}/{file_path}"
+        
+        try:
+            # Fetch the file from the web
+            with urllib.request.urlopen(url, timeout=10) as response:
+                remote_content = response.read()
+                remote_checksum = hashlib.sha256(remote_content).hexdigest()
+                
+                if remote_checksum == local_checksum:
+                    verified_count += 1
+                else:
+                    failure(f"Checksum mismatch: {file_path}")
+                    progress(f"    Local:  {local_checksum}")
+                    progress(f"    Remote: {remote_checksum}")
+                    all_match = False
+                    failed_files.append(file_path)
+                    
+        except urllib.error.HTTPError as e:
+            failure(f"HTTP error fetching {file_path}")
+            progress(f"    Status: {e.code} {e.reason}")
+            all_match = False
+            failed_files.append(file_path)
+            
+        except urllib.error.URLError as e:
+            failure(f"Network error fetching {file_path}")
+            progress(f"    Error: {str(e.reason)}")
+            all_match = False
+            failed_files.append(file_path)
+            
+        except Exception as e:
+            failure(f"Error verifying {file_path}")
+            progress(f"    Error: {str(e)}")
+            all_match = False
+            failed_files.append(file_path)
+    
+    if all_match:
+        success(f"Deployment verified: {verified_count} files match")
+    else:
+        failure(f"Deployment verification failed")
+        progress(f"    {len(failed_files)} file(s) failed verification")
+        
+    return all_match
+
+
 def cloudfront_invalidation(session: boto3.Session, dist_id: str, paths: Set[str]) -> None:
     """Create a CloudFront invalidation for the specified paths.
     
@@ -915,19 +1033,24 @@ def cloudfront_invalidation(session: boto3.Session, dist_id: str, paths: Set[str
         progress("No files to invalidate")
         return
 
-    if '/index.html' in paths:
+    if 'index.html' in paths or '/index.html' in paths:
         paths.add('/')
 
-    # Sanitize paths by replacing invalid characters with *
+    # Sanitize paths by replacing invalid characters with URL encoding
     sanitized_paths = set()
     for path in paths:
-        # Find the first invalid character
-        for i, char in enumerate(path):
-            if not (char.isalnum() or char in '-_/'):
-                # Truncate at the first invalid character and add *
-                sanitized_path = path[:i] + '*'
-                sanitized_paths.add(sanitized_path)
+        # Check if path contains invalid characters
+        has_invalid = False
+        for char in path:
+            if not (char.isalnum() or char in '-_/.'):
+                has_invalid = True
                 break
+        
+        if has_invalid:
+            # URL encode the path
+            import urllib.parse
+            sanitized_path = urllib.parse.quote(path)
+            sanitized_paths.add(sanitized_path)
         else:
             # If no invalid characters found, use the original path
             sanitized_paths.add(path)
@@ -935,15 +1058,18 @@ def cloudfront_invalidation(session: boto3.Session, dist_id: str, paths: Set[str
     cloudfront_client = session.client('cloudfront')
     
     try:
+        # Format paths with leading slash (but don't double up if already present)
+        formatted_paths = [path if path.startswith('/') else f'/{path}' for path in sanitized_paths]
+        
         progress(f'Invalidating {len(sanitized_paths)} paths')
-        progress([f'/{path}' for path in sanitized_paths])
+        progress(formatted_paths)
         # Create the invalidation
         response = cloudfront_client.create_invalidation(
             DistributionId=dist_id,
             InvalidationBatch={
                 'Paths': {
                     'Quantity': len(sanitized_paths),
-                    'Items': [f'/{path}' for path in sanitized_paths]
+                    'Items': formatted_paths
                 },
                 'CallerReference': str(uuid.uuid4())
             }
@@ -986,6 +1112,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Manage AWS infrastructure for static websites')
     parser.add_argument('--register', action='store_true', help='Register new domains')
     parser.add_argument('--setup', action='store_true', help='Set up AWS infrastructure')
+    parser.add_argument('--verify-all', action='store_true', help='Verify all files (default: only changed files)')
     parser.add_argument('domains', nargs='*', help='Additional domains')
 
     try:
@@ -1010,7 +1137,9 @@ if __name__ == "__main__":
     domains = list(map(str.lower, domains))
     
     # Create a boto3 session
-    session = boto3.Session()   # Filter out subdomains of domains that are already in the list
+    session = boto3.Session()
+    
+    # Filter out subdomains of domains that are already in the list
     
     # Sort by length (shortest first) to ensure we check parent domains first
     domains.sort(key=len)
@@ -1043,6 +1172,10 @@ if __name__ == "__main__":
         
         # Check if we have a certificate with all of these names on it
         cert_arn = acm(session, parent_domains, hosted_zones)
+        
+        if not cert_arn:
+            failure("Failed to obtain ACM certificate")
+            sys.exit(1)
 
         log_bucket = "scram-" + ''.join(c for c in bucket if c.isalnum() or c == '-')
         
@@ -1067,3 +1200,16 @@ if __name__ == "__main__":
 
     # Create a CloudFront invalidation
     cloudfront_invalidation(session, dist_id, uploaded)
+    
+    # Verify deployment by fetching files from the web
+    if uploaded or args.setup:
+        progress("Waiting a moment for CloudFront to propagate...")
+        time.sleep(5)  # Give CloudFront a moment to serve the new content
+        
+        # Build local checksums for verification
+        cwd = pathlib.Path.cwd()
+        local_checksums = build_local_checksum_map(cwd)
+        
+        # Verify only changed files by default, or all files if --verify-all is specified
+        files_to_verify = None if args.verify_all else uploaded
+        verify_deployment(domains, local_checksums, files_to_verify)
