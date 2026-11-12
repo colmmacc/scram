@@ -1,0 +1,3 @@
+# Runtime dependencies for scram.py
+boto3>=1.28.0
+termcolor>=2.3.0

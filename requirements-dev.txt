@@ -1,0 +1,8 @@
+# Development dependencies for testing.
+# Includes everything in requirements.txt plus the test toolchain.
+-r requirements.txt
+
+pytest>=7.4.0
+pytest-cov>=4.1.0
+pytest-mock>=3.11.1
+moto[all]>=4.2.0
