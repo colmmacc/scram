@@ -16,6 +16,10 @@ SCRAM must not silently break existing, live resources.
   record that points somewhere else, replacing a bucket policy that already has
   unrelated statements, deleting anything) require explicit confirmation.
 - Read/describe/list operations are always safe and need no confirmation.
+- Concurrent deploys are guarded by a best-effort remote lock in the log
+  bucket; it expires so a crashed run does not block the site forever.
+- SCRAM only removes CloudFront Functions and WAF associations it created.
+  Pre-existing resources are adopted only when their identity is unambiguous.
 
 ## 2. One-shot
 
@@ -30,6 +34,8 @@ Resources SCRAM owns end-to-end:
 - S3 content bucket and log bucket
 - CloudFront distribution (with Origin Access Control)
 - Route 53 alias records (A/AAAA) pointing at CloudFront
+- Optional immutable release prefixes, monitoring alarms, redirects, custom
+  error pages, and access controls
 
 Requirements:
 
@@ -57,3 +63,10 @@ The S3 content bucket must not be publicly accessible.
   options, referrer policy) so the site ships secure defaults. HSTS is
   conservative by default (short `max-age`, no `includeSubDomains`/`preload`)
   because it is sticky and hard to walk back.
+- The local file scan is deny-by-default for operational and secret-bearing
+  files: VCS metadata, virtualenvs, `scram.toml`, `aliases`, and dotfiles
+  (other than `.well-known`) are never published unless explicitly enabled.
+- Staging/preview environments use the same private-bucket-plus-OAC model.
+  Basic auth and WAF allowlists are available when a preview must not be
+  public, and basic-auth credentials are treated as visible to IAM users who
+  can read CloudFront Functions.

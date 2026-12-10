@@ -56,6 +56,23 @@ class TestJsonMode:
         scram.flush_json()
         assert capsys.readouterr().out == ''
 
+    def test_json_confirm_declines_without_input(self, monkeypatch):
+        scram.OUTPUT_MODE = 'json'
+        scram._JSON_RECORDS.clear()
+        monkeypatch.setattr(scram, 'ASSUME_YES', False)
+        monkeypatch.setattr(
+            'builtins.input',
+            lambda *a: (_ for _ in ()).throw(
+                AssertionError('must not prompt in JSON mode')
+            ),
+        )
+
+        assert scram.confirm("Overwrite live record?") is False
+        assert any(
+            record['level'] == 'fail' and '--yes' in record['message']
+            for record in scram._JSON_RECORDS
+        )
+
 
 class TestHumanMode:
     def test_human_prints_labels(self, capsys):

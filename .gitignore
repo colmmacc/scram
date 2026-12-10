@@ -32,3 +32,6 @@ htmlcov/
 
 # Project specific: deploy-time aliases file lives per-site, not in the repo
 aliases
+scram.toml
+.scramignore
+.scram/

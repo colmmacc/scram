@@ -61,12 +61,13 @@ class TestLoadConfig:
         assert 'unknown config key' in captured.out
         assert 'bogus_key' not in cfg
 
-    def test_malformed_toml_falls_back_to_defaults(self, tmp_path, capsys):
+    def test_malformed_toml_is_fatal(self, tmp_path, capsys):
         config_file = tmp_path / 'scram.toml'
         config_file.write_text('this is = = not valid toml\n')
         cfg = scram.load_config(config_file)
-        # Falls back to defaults rather than crashing
-        assert cfg['spa'] is False
+        # Malformed config must stop the run, not silently continue with
+        # defaults that may not reflect the user's intent.
+        assert cfg is None
 
     def test_security_headers_wrong_type_is_rejected(self, tmp_path, capsys):
         config_file = tmp_path / 'scram.toml'

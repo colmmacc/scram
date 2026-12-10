@@ -23,6 +23,20 @@ A Python tool for managing AWS infrastructure for static websites.
 - Optional `scram.toml` config file
 - Human, `--quiet`, and `--json` output modes
 - Subdomain and wildcard domain support
+- Safe file selection: never publishes VCS metadata, virtualenvs, `scram.toml`,
+  `aliases`, or dotfiles (except `.well-known`); additional exclusions via
+  `.scramignore`
+- Stable site identity: the bucket comes from the primary domain, not from
+  whichever alias happens to sort first
+- Immutable release deployments with retention and one-command rollback
+- Per-path cache rules and CloudFront compression
+- Redirects/rewrites, custom error pages, and maintenance mode
+- Private staging via basic auth or a WAF IP allowlist
+- CloudWatch alarms and CloudFront log summaries
+- Ephemeral preview environments
+- CI workflow and IAM/OIDC policy generation
+- Read-only `status`, `diff`, and release `history` commands
+- Best-effort remote deploy locking
 
 ## Design principles
 
@@ -173,6 +187,16 @@ price_class = "PriceClass_100"      # PriceClass_All | PriceClass_200 | PriceCla
 route53_sync_attempts = 60          # INSYNC poll budget (attempts)
 route53_sync_delay = 5              # seconds between INSYNC polls
 domains = ["www.example.com", "blog.example.com"]
+# bucket = "my-site-bucket"         # default: primary domain (directory name)
+# include_hidden = false            # publish dotfiles other than .well-known
+# releases = true                   # immutable release prefixes + rollback
+# keep_releases = 5
+# compress = true
+# maintenance = false
+# locking = true
+# ip_allowlist = ["203.0.113.0/24"]
+# monitoring = true
+# alarm_email = "ops@example.com"
 
 [security_headers]
 hsts_max_age = 31536000
@@ -180,8 +204,166 @@ hsts_include_subdomains = true
 # hsts_preload = true   # opt-in; hard to walk back once set
 ```
 
+Cache rules, custom error pages, redirects, and basic auth are covered in the
+sections below.
+
 Point at a different file with `--config path/to/file.toml`. Unknown keys are
-warned about and ignored.
+warned about and ignored. Malformed config or values of the wrong type stop the
+run rather than silently falling back to defaults.
+
+The bucket name defaults to the primary domain (the site directory name), not
+the first alias, so adding or removing aliases cannot switch buckets. Set
+`bucket` explicitly if you need a different name. When upgrading from an older
+SCRAM that derived the bucket from the shortest domain, set `bucket` to the
+existing bucket name to avoid creating a new one.
+
+### File selection and `.scramignore`
+
+SCRAM only publishes site content. It skips VCS metadata, virtualenvs,
+`node_modules`, `scram.toml`, `aliases`, `.scramignore`, and dotfiles by default.
+`.well-known` is the one hidden directory that is published, since it is public
+by convention. Set `include_hidden = true` to opt into publishing other
+hidden files.
+
+Add additional glob exclusions in `.scramignore` (one per line, `#` comments
+allowed). The same file selection is used for sync, prune, and verification:
+
+```text
+# .scramignore
+private/
+*.draft.html
+notes.txt
+```
+
+### Releases and rollback
+
+Set `releases = true` to deploy each sync to an immutable prefix
+(`releases/<release-id>/`) and switch the CloudFront origin to it. The previous
+release stays available, so a bad deploy can be rolled back without uploading
+anything:
+
+```bash
+python scram.py --setup --yes       # deploys a new release
+python scram.py --history           # list releases and the current one
+python scram.py --rollback          # roll back to the previous release
+python scram.py --rollback 20261210T120000Z-abc1234
+```
+
+`keep_releases` controls how many old releases are retained (default 5). The
+current release is always kept. Release manifests are stored in the log bucket
+under `scram-state/` and in `.scram/releases/`.
+
+### Cache rules and compression
+
+Set cache lifetimes per path with `[[cache]]` rules. Rules are evaluated in
+order and the first match wins. Use this to make HTML revalidatable while
+fingerprinted assets are cached for a year:
+
+```toml
+compress = true
+
+[[cache]]
+pattern = "*.html"
+max_age = 0
+
+[[cache]]
+pattern = "/assets/*"
+max_age = 31536000
+immutable = true
+```
+
+Changing a rule re-uploads affected files with the new `Cache-Control` header.
+
+### Redirects, rewrites, error pages, and maintenance
+
+A `_redirects` file (override with `redirects_file`) supports redirects and
+internal rewrites:
+
+```text
+# from to [status]
+/old /new 301
+/app /index.html 200
+```
+
+Custom error pages are configured with `[error_pages]`. SPA mode still wins for
+403/404 so client-side routing keeps working:
+
+```toml
+[error_pages]
+404 = "/404.html"
+500 = "/500.html"
+```
+
+Set `maintenance = true` to return a 503 for every request. Put a
+`maintenance.html` file in the site directory to customize the page.
+
+These behaviors are implemented as a CloudFront Function. Only functions SCRAM
+created are managed; a pre-existing function on the distribution is left alone.
+
+### Private/staging access
+
+For non-production sites, SCRAM can restrict access:
+
+```toml
+# IP allowlist -> WAF web ACL (AWS WAF charges apply)
+ip_allowlist = ["203.0.113.0/24", "2001:db8::/32"]
+
+# Or basic auth (mutually independent of the allowlist)
+[basic_auth]
+username = "preview"
+password = "use-a-dedicated-password"
+```
+
+Basic-auth credentials are embedded in the CloudFront Function code, so anyone
+with `cloudfront:GetFunction` can read them. Use a dedicated password and
+restrict that permission. The config file itself is never published.
+
+### Monitoring and log stats
+
+Set `monitoring = true` and `alarm_email` to create CloudWatch alarms for
+CloudFront 5xx responses and ACM certificate expiry, with an SNS email
+subscription (the recipient must confirm it). Summarize the access logs
+CloudFront already writes with:
+
+```bash
+python scram.py --stats --stats-days 7
+```
+
+### Preview environments
+
+Deploy the current directory to a temporary private bucket and a
+`*.cloudfront.net` distribution, with no DNS or certificate changes:
+
+```bash
+python scram.py --preview --preview-name my-branch
+python scram.py --preview-destroy
+```
+
+Preview state lives in `.scram/preview.json`.
+
+### CI generation
+
+Generate a GitHub Actions workflow plus IAM and OIDC trust policies:
+
+```bash
+python scram.py --init-ci --github-repo OWNER/REPOSITORY --ci-branch main
+```
+
+This writes `.github/workflows/scram.yml` and `.scram/ci/{iam-policy,trust-policy}.json`,
+then prints the remaining setup steps (OIDC provider, role, repository
+variable). Review the IAM policy before attaching it.
+
+### Status, diff, and locking
+
+```bash
+python scram.py --status    # read-only resource report
+python scram.py --diff      # local/remote and config differences
+python scram.py --history   # release history
+```
+
+Mutating commands take a best-effort remote lock in the log bucket to prevent
+concurrent deploys. Use `--no-lock` or `locking = false` to disable it. Locks
+expire after 30 minutes so a crashed deploy does not block forever.
 
 ### Security headers
 
@@ -197,7 +379,9 @@ deliberately, since browsers honor them for the full `max-age`.
 - Default: human-readable, colored (color auto-disables when output isn't a
   terminal, and respects `NO_COLOR`).
 - `--quiet`: only prints failures.
-- `--json`: emits a single JSON object of events, for CI/automation.
+- `--json`: emits a single JSON object of events, for CI/automation. It is
+  non-interactive: any operation that would require confirmation is declined
+  unless `--yes` is also supplied.
 
 Note: `--json`/`--quiet` affect presentation only. Process exit codes are what
 automation should branch on — SCRAM exits non-zero when deployment verification

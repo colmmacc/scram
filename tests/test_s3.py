@@ -363,8 +363,8 @@ class TestContentType:
 
     def test_unknown_extension_falls_back(self):
         import pathlib
-        assert scram._content_type_for(pathlib.Path('a.unknownext')) == 'binary/octet-stream'
-        assert scram._content_type_for(pathlib.Path('LICENSE')) == 'binary/octet-stream'
+        assert scram._content_type_for(pathlib.Path('a.unknownext')) == 'application/octet-stream'
+        assert scram._content_type_for(pathlib.Path('LICENSE')) == 'application/octet-stream'
 
 
 class TestS3Sync:
@@ -466,7 +466,7 @@ class TestS3Sync:
 
     @mock_aws
     def test_s3_sync_unknown_extension_uses_octet_stream(self, mock_session, tmp_path, monkeypatch):
-        """Files with an unrecognized extension default to binary/octet-stream."""
+        """Files with an unrecognized extension default to application/octet-stream."""
         bucket = 'test-bucket'
         s3_client = mock_session.client('s3')
         s3_client.create_bucket(Bucket=bucket)
@@ -479,7 +479,7 @@ class TestS3Sync:
 
         assert 'data.unknownext' in uploaded
         obj = s3_client.head_object(Bucket=bucket, Key='data.unknownext')
-        assert obj['ContentType'] == 'binary/octet-stream'
+        assert obj['ContentType'] == 'application/octet-stream'
 
     @mock_aws
     def test_s3_sync_no_extension_uses_octet_stream(self, mock_session, tmp_path, monkeypatch):
@@ -495,4 +495,4 @@ class TestS3Sync:
 
         assert 'LICENSE' in uploaded
         obj = s3_client.head_object(Bucket=bucket, Key='LICENSE')
-        assert obj['ContentType'] == 'binary/octet-stream'
+        assert obj['ContentType'] == 'application/octet-stream'
